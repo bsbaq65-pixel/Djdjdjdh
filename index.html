@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>AR Fire Sword</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #000;
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    font-family: 'Courier New', monospace;
+  }
+  #container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
+  video { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; display: block; }
+  #hud {
+    position: absolute; top: 0; left: 0;
+    pointer-events: none; z-index: 10; padding: 10px;
+  }
+  #fps   { color: #f80; font-size: 13px; text-shadow: 0 0 8px #f80; }
+  #state { color: #ff4; font-size: 13px; margin-top: 4px; text-shadow: 0 0 6px #ff4; min-height: 18px; }
+  #hint  { color: #aaa; font-size: 10px; margin-top: 3px; }
+  #controls {
+    position: absolute; bottom: 12px; left: 50%;
+    transform: translateX(-50%);
+    display: flex; gap: 8px; z-index: 20;
+  }
+  button {
+    background: rgba(0,0,0,0.85); border: 1px solid #f80; color: #f80;
+    padding: 9px 14px; font-family: 'Courier New'; font-size: 11px;
+    cursor: pointer; letter-spacing: 1px;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  button:active { background: #f80; color: #000; }
+  #statusMsg {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%,-50%);
+    color: #f80; font-size: 14px; text-align: center;
+    text-shadow: 0 0 10px #f80; z-index: 30; pointer-events: none;
+    line-height: 1.8;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="c"></canvas>
+  <div id="hud">
+    <div id="fps">FPS: --</div>
+    <div id="state">⚔️ ВСТАНЬ В ПОЛНЫЙ РОСТ</div>
+    <div id="hint">Меч появится на поясе</div>
+  </div>
+  <div id="statusMsg">⟳ Загрузка моделей...<br><small style="color:#888;font-size:11px">~15 секунд</small></div>
+  <div id="controls">
+    <button onclick="switchCam('user')">📱 ФРОНТ</button>
+    <button onclick="switchCam('environment')">📷 ЗАДНЯЯ</button>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+
+<script>
+// ══════════════════════════════════════════
+//  SETUP
+// ══════════════════════════════════════════
+const video   = document.getElementById('video');
+const canvas  = document.getElementById('c');
+const ctx     = canvas.getContext('2d');
+const statusEl= document.getElementById('statusMsg');
+const fpsEl   = document.getElementById('fps');
+const stateEl = document.getElementById('state');
+const hintEl  = document.getElementById('hint');
+
+let W = 640, H = 480;
+let facing = 'user';
+let mpCam = null, stream = null;
+
+let fc=0, fpsT=0, fps=0;
+
+// ══════════════════════════════════════════
+//  SWORD STATE
+// ══════════════════════════════════════════
+const sword = {
+  // Позиция рукояти и кончика
+  hx: 0, hy: 0,   // рукоять
+  tx: 0, ty: 0,   // кончик
+  len: 0,          // длина в пикселях
+
+  // Состояние
+  sheathed: true,      // в ножнах (на поясе)
+  grabbed: false,      // взят рукой
+  grabHand: null,      // 'left'|'right'|'both'
+
+  // Анимация вытаскивания
+  drawProgress: 0,     // 0=в ножнах, 1=полностью вытащен
+  sheatheX: 0, sheatheY: 0,  // позиция ножен (пояс)
+  sheatheAngle: Math.PI / 6,
+
+  // Скорость (для огня)
+  prevHx: 0, prevHy: 0,
+  prevTx: 0, prevTy: 0,
+  speed: 0,
+
+  // Угол
+  angle: -Math.PI / 6,
+};
+
+// ══════════════════════════════════════════
+//  FIRE PARTICLES
+// ══════════════════════════════════════════
+const particles = [];
+const MAX_PARTICLES = 350;
+
+function spawnFire(x, y, speedX, speedY, intensity) {
+  const count = Math.floor(intensity * 5);
+  for (let i = 0; i < count && particles.length < MAX_PARTICLES; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = Math.random() * 4 + 1;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed * 0.5 + speedX * 0.3,
+      vy: Math.sin(angle) * speed * 0.5 + speedY * 0.3 - 2,
+      life: 1.0,
+      decay: Math.random() * 0.03 + 0.02,
+      size: Math.random() * 8 + 3,
+      type: Math.random() < 0.3 ? 'ember' : 'flame',
+    });
+  }
+}
+
+function spawnBladeTrail(sx, sy, ex, ey, speed) {
+  if (speed < 3) return;
+  const steps = 8;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = sx + (ex - sx) * t;
+    const y = sy + (ey - sy) * t;
+    const intensity = Math.min(1, speed / 15);
+    spawnFire(x, y, 0, -1, intensity * 0.6);
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x  += p.vx;
+    p.y  += p.vy;
+    p.vx *= 0.95;
+    p.vy -= 0.15;  // подъём огня
+    p.life -= p.decay;
+    p.size *= 0.97;
+    if (p.life <= 0 || p.size < 0.5) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    const a = p.life;
+    if (p.type === 'flame') {
+      // Градиент огня: белый->жёлтый->оранжевый->красный->прозрачный
+      const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.size);
+      g.addColorStop(0,   `rgba(255,255,200,${a})`);
+      g.addColorStop(0.3, `rgba(255,200,0,${a * 0.9})`);
+      g.addColorStop(0.6, `rgba(255,80,0,${a * 0.7})`);
+      g.addColorStop(1,   `rgba(200,0,0,0)`);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fillStyle = g;
+      ctx.fill();
+    } else {
+      // Искра
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size * 0.4, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(255,220,50,${a})`;
+      ctx.fill();
+    }
+  });
+}
+
+// ══════════════════════════════════════════
+//  DRAW SWORD
+// ══════════════════════════════════════════
+function drawSword(hx, hy, tx, ty, progress, speed) {
+  const dx = tx - hx, dy = ty - hy;
+  const len = Math.hypot(dx, dy);
+  if (len < 5) return;
+  const ux = dx / len, uy = dy / len;  // unit вектор вдоль клинка
+  const nx = -uy, ny = ux;             // нормаль
+
+  // Частичное отображение при вытаскивании
+  const p = Math.max(0, Math.min(1, progress));
+  const shx = hx, shy = hy;
+  const stx = hx + dx * p, sty = hy + dy * p;
+
+  ctx.save();
+
+  // ── Свечение клинка ──
+  if (speed > 2) {
+    ctx.shadowColor = '#ff6600';
+    ctx.shadowBlur = 20 + speed * 2;
+  }
+
+  // ── Клинок ──
+  const bladeW = 4;
+  ctx.beginPath();
+  ctx.moveTo(shx + nx * bladeW, shy + ny * bladeW);
+  ctx.lineTo(stx + nx * (bladeW * 0.1), sty + ny * (bladeW * 0.1));
+  ctx.lineTo(stx - nx * (bladeW * 0.1), sty - ny * (bladeW * 0.1));
+  ctx.lineTo(shx - nx * bladeW, shy - ny * bladeW);
+  ctx.closePath();
+
+  // Градиент вдоль клинка
+  const grad = ctx.createLinearGradient(shx, shy, stx, sty);
+  grad.addColorStop(0,   '#ffffff');
+  grad.addColorStop(0.1, '#ffffaa');
+  grad.addColorStop(0.4, '#ffaa00');
+  grad.addColorStop(0.8, '#ff4400');
+  grad.addColorStop(1,   '#ff0000');
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // ── Линия середины (блик) ──
+  ctx.beginPath();
+  ctx.moveTo(shx, shy);
+  ctx.lineTo(stx * 0.85 + shx * 0.15, sty * 0.85 + shy * 0.15);
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+  ctx.lineWidth = 1.5;
+  ctx.shadowBlur = 0;
+  ctx.stroke();
+
+  // ── Гарда (крестовина) ──
+  const guardX = shx + ux * 8, guardY = shy + uy * 8;
+  ctx.beginPath();
+  ctx.moveTo(guardX + nx * 14, guardY + ny * 14);
+  ctx.lineTo(guardX - nx * 14, guardY - ny * 14);
+  ctx.strokeStyle = '#cc8800';
+  ctx.lineWidth = 5;
+  ctx.lineCap = 'round';
+  ctx.shadowColor = '#ffaa00';
+  ctx.shadowBlur = 8;
+  ctx.stroke();
+
+  // ── Рукоять ──
+  ctx.beginPath();
+  ctx.moveTo(shx + nx * 3, shy + ny * 3);
+  ctx.lineTo(shx - ux * 28 + nx * 3, shy - uy * 28 + ny * 3);
+  ctx.lineTo(shx - ux * 28 - nx * 3, shy - uy * 28 - ny * 3);
+  ctx.lineTo(shx - nx * 3, shy - ny * 3);
+  ctx.closePath();
+  const gripGrad = ctx.createLinearGradient(shx, shy, shx - ux*28, shy - uy*28);
+  gripGrad.addColorStop(0, '#8B4513');
+  gripGrad.addColorStop(0.5, '#D2691E');
+  gripGrad.addColorStop(1, '#8B4513');
+  ctx.fillStyle = gripGrad;
+  ctx.shadowBlur = 0;
+  ctx.fill();
+
+  // Навершие
+  ctx.beginPath();
+  ctx.arc(shx - ux * 30, shy - uy * 30, 5, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffcc00';
+  ctx.shadowColor = '#ffaa00'; ctx.shadowBlur = 10;
+  ctx.fill();
+
+  ctx.restore();
+
+  // Постоянный огонь вдоль клинка когда вытащен
+  if (p > 0.5) {
+    const fireIntensity = 0.15 + Math.min(1, speed / 20) * 0.6;
+    const fireSteps = 6;
+    for (let i = 0; i < fireSteps; i++) {
+      const t = 0.3 + (i / fireSteps) * 0.7;
+      const fx = shx + (stx - shx) * t;
+      const fy = shy + (sty - shy) * t;
+      if (Math.random() < fireIntensity) {
+        spawnFire(fx, fy, 0, 0, 0.15);
+      }
+    }
+  }
+}
+
+// ══════════════════════════════════════════
+//  DRAW SHEATH (ножны на поясе)
+// ══════════════════════════════════════════
+function drawSheath(x, y, angle, showGrip) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+
+  // Ножны
+  const sheathLen = 90;
+  const sheathW   = 8;
+  ctx.beginPath();
+  ctx.roundRect(-sheathW/2, -10, sheathW, sheathLen, 4);
+  ctx.fillStyle = '#4a3000';
+  ctx.strokeStyle = '#8B6914';
+  ctx.lineWidth = 2;
+  ctx.fill(); ctx.stroke();
+
+  // Полоски на ножнах
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = '#8B6914';
+    ctx.fillRect(-sheathW/2 - 1, 15 + i * 22, sheathW + 2, 4);
+  }
+
+  // Рукоять торчит из ножен
+  if (showGrip) {
+    ctx.fillStyle = '#8B4513';
+    ctx.fillRect(-3, -28, 6, 22);
+    ctx.beginPath();
+    ctx.arc(0, -30, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffcc00';
+    ctx.shadowColor = '#ffaa00'; ctx.shadowBlur = 8;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // Гарда
+    ctx.fillStyle = '#cc8800';
+    ctx.fillRect(-12, -10, 24, 5);
+  }
+
+  ctx.restore();
+}
+
+// ══════════════════════════════════════════
+//  HAND SKELETON
+// ══════════════════════════════════════════
+const HAND_CONN = [
+  [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+  [13,17],[0,17],[17,18],[18,19],[19,20],
+];
+
+function drawHandSkeleton(kps, color) {
+  HAND_CONN.forEach(([a,b]) => {
+    ctx.beginPath();
+    ctx.moveTo(kps[a].x, kps[a].y);
+    ctx.lineTo(kps[b].x, kps[b].y);
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.globalAlpha = 0.7; ctx.stroke();
+  });
+  kps.forEach((kp, i) => {
+    ctx.beginPath();
+    ctx.arc(kp.x, kp.y, [4,8,12,16,20].includes(i) ? 5 : 3, 0, Math.PI*2);
+    ctx.fillStyle = color; ctx.globalAlpha = 1; ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+// ══════════════════════════════════════════
+//  MEDIAPIPE
+// ══════════════════════════════════════════
+let lastHands = null, lastPose = null;
+let handsLoaded = false, poseLoaded = false;
+
+const mpHands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+mpHands.setOptions({ maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: 0.7, minTrackingConfidence: 0.6 });
+mpHands.onResults(r => { lastHands = r; handsLoaded = true; checkLoaded(); });
+
+const mpPose = new Pose({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${f}`
+});
+mpPose.setOptions({ modelComplexity: 0, smoothLandmarks: true, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+mpPose.onResults(r => { lastPose = r; poseLoaded = true; checkLoaded(); });
+
+function checkLoaded() {
+  if (handsLoaded && poseLoaded) {
+    statusEl.style.display = 'none';
+  }
+}
+
+// ══════════════════════════════════════════
+//  CAMERA
+// ══════════════════════════════════════════
+async function startCamera(f) {
+  facing = f;
+  if (mpCam) { mpCam.stop(); mpCam = null; }
+  if (stream) stream.getTracks().forEach(t => t.stop());
+
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: f, width: { ideal: 640 }, height: { ideal: 480 } }
+    });
+    video.srcObject = stream;
+    await new Promise(r => { video.onloadedmetadata = r; });
+    video.play();
+
+    W = video.videoWidth  || 640;
+    H = video.videoHeight || 480;
+    canvas.width = W; canvas.height = H;
+
+    let toggle = 0;
+    mpCam = new Camera(video, {
+      onFrame: async () => {
+        toggle++;
+        if (toggle % 2 === 0) await mpPose.send({ image: video });
+        await mpHands.send({ image: video });
+        drawFrame();
+      },
+      width: W, height: H,
+    });
+    mpCam.start();
+  } catch(e) {
+    statusEl.innerHTML = '❌ НЕТ ДОСТУПА К КАМЕРЕ<br><small style="color:#888">Нужен HTTPS</small>';
+  }
+}
+
+function switchCam(f) { startCamera(f); }
+
+// ══════════════════════════════════════════
+//  COORDINATE HELPERS
+// ══════════════════════════════════════════
+function px(lm) { return facing === 'user' ? (1 - lm.x) * W : lm.x * W; }
+function py(lm) { return lm.y * H; }
+
+// ══════════════════════════════════════════
+//  MAIN FRAME
+// ══════════════════════════════════════════
+// Захват
+let grabState = {
+  rightGrab: false, leftGrab: false,
+  rightDist: Infinity, leftDist: Infinity,
+};
+
+const GRAB_DIST = 60;   // пикс до рукояти чтобы схватить
+
+function drawFrame() {
+  // FPS
+  fc++;
+  const now = performance.now();
+  if (now - fpsT >= 1000) { fps = fc; fc = 0; fpsT = now; fpsEl.textContent = `FPS: ${fps}`; }
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Видео
+  ctx.save();
+  if (facing === 'user') { ctx.translate(W, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+
+  // Собираем руки
+  let rightHand = null, leftHand = null;
+
+  if (lastHands?.multiHandLandmarks?.length) {
+    lastHands.multiHandLandmarks.forEach((lms, idx) => {
+      const raw = lastHands.multiHandedness?.[idx]?.label || 'Right';
+      const isLeft = facing === 'user' ? raw === 'Right' : raw === 'Left';
+      const kps = lms.map(lm => ({ x: px(lm), y: py(lm) }));
+      const color = isLeft ? '#ff99cc' : '#aaddff';
+      drawHandSkeleton(kps, color);
+      // Запястье = kps[0], центр ладони = kps[9]
+      if (isLeft)  leftHand  = { kps, palm: kps[9], wrist: kps[0] };
+      else         rightHand = { kps, palm: kps[9], wrist: kps[0] };
+    });
+  }
+
+  // Поза — определяем пояс
+  let waistX = W / 2, waistY = H * 0.6;
+  let hipL = null, hipR = null, shoulderL = null, shoulderR = null;
+
+  if (lastPose?.poseLandmarks) {
+    const lm = lastPose.poseLandmarks;
+    // MediaPipe Pose: 23=left_hip, 24=right_hip, 11=left_shoulder, 12=right_shoulder
+    hipL      = { x: px(lm[23]), y: py(lm[23]) };
+    hipR      = { x: px(lm[24]), y: py(lm[24]) };
+    shoulderL = { x: px(lm[11]), y: py(lm[11]) };
+    shoulderR = { x: px(lm[12]), y: py(lm[12]) };
+
+    // Пояс = правее центра бедра (правый бок)
+    waistX = (hipR.x * 0.7 + hipL.x * 0.3);
+    waistY = (hipL.y + hipR.y) / 2;
+
+    // Длина меча = ~80% высоты торса
+    const torsoH = Math.abs(((shoulderL.y + shoulderR.y)/2) - waistY);
+    sword.len = Math.max(100, torsoH * 1.1);
+
+    // Рисуем точки бедер для отладки (маленькие)
+    [hipL, hipR].forEach(p => {
+      ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(255,200,0,0.5)'; ctx.fill();
+    });
+  }
+
+  // ── ЛОГИКА МЕЧА ──────────────────────────────
+
+  // Позиция ножен на поясе
+  sword.sheatheX = waistX + 15;
+  sword.sheatheY = waistY;
+
+  // Определяем захват руками
+  const gripX = sword.hx, gripY = sword.hy;
+
+  const rDist = rightHand ? Math.hypot(rightHand.palm.x - gripX, rightHand.palm.y - gripY) : Infinity;
+  const lDist = leftHand  ? Math.hypot(leftHand.palm.x  - gripX, leftHand.palm.y  - gripY) : Infinity;
+
+  const wasGrabbed = sword.grabbed;
+
+  // Захват: ладонь близко к рукояти
+  const rightClose = rDist < GRAB_DIST;
+  const leftClose  = lDist < GRAB_DIST;
+
+  if (!sword.grabbed) {
+    // Меч в ножнах или лежит — схватить можно
+    if (rightClose || leftClose) {
+      sword.grabbed = true;
+      sword.grabHand = rightClose && leftClose ? 'both' : (rightClose ? 'right' : 'left');
+      sword.sheathed = false;
+    }
+  } else {
+    // Уже в руке — следим за рукой
+    const mainHand = sword.grabHand === 'left' ? leftHand : rightHand;
+    const offHand  = sword.grabHand === 'left' ? rightHand : leftHand;
+
+    if (!mainHand && !offHand) {
+      // Руки убрали — меч падает (упрощённо остаётся на месте)
+      sword.grabbed = false;
+    } else {
+      // Проверяем двуручный захват
+      if (sword.grabHand !== 'both' && offHand) {
+        const oDist = Math.hypot(offHand.palm.x - gripX, offHand.palm.y - gripY);
+        if (oDist < GRAB_DIST * 1.5) {
+          sword.grabHand = 'both';
+        }
+      }
+
+      // Обновляем позицию рукояти
+      let newHx = sword.hx, newHy = sword.hy;
+
+      if (sword.grabHand === 'both' && rightHand && leftHand) {
+        // Две руки — рукоять между руками, угол = линия между руками
+        const mx = (rightHand.palm.x + leftHand.palm.x) / 2;
+        const my = (rightHand.palm.y + leftHand.palm.y) / 2;
+        newHx = mx; newHy = my;
+        const adx = rightHand.palm.x - leftHand.palm.x;
+        const ady = rightHand.palm.y - leftHand.palm.y;
+        sword.angle = Math.atan2(ady, adx) - Math.PI / 2;
+      } else if (rightHand && (sword.grabHand === 'right' || sword.grabHand === 'both')) {
+        newHx = rightHand.palm.x; newHy = rightHand.palm.y;
+      } else if (leftHand && sword.grabHand === 'left') {
+        newHx = leftHand.palm.x; newHy = leftHand.palm.y;
+      }
+
+      // Плавное следование
+      sword.hx += (newHx - sword.hx) * 0.6;
+      sword.hy += (newHy - sword.hy) * 0.6;
+    }
+  }
+
+  // Анимация вытаскивания
+  if (!sword.sheathed) {
+    sword.drawProgress = Math.min(1, sword.drawProgress + 0.06);
+  } else {
+    sword.drawProgress = Math.max(0, sword.drawProgress - 0.05);
+    // Меч в ножнах — рукоять торчит из ножен
+    sword.hx = sword.sheatheX;
+    sword.hy = sword.sheatheY - 15;
+    sword.angle = sword.sheatheAngle;
+  }
+
+  // Кончик меча
+  sword.tx = sword.hx + Math.sin(sword.angle) * sword.len;
+  sword.ty = sword.hy - Math.cos(sword.angle) * sword.len;
+
+  // Скорость для огня
+  const vhx = sword.hx - sword.prevHx, vhy = sword.hy - sword.prevHy;
+  const vtx = sword.tx - sword.prevTx, vty = sword.ty - sword.prevTy;
+  sword.speed = Math.max(Math.hypot(vhx, vhy), Math.hypot(vtx, vty));
+
+  // Огонь при размахивании
+  if (!sword.sheathed && sword.drawProgress > 0.5) {
+    spawnBladeTrail(sword.hx, sword.hy, sword.tx, sword.ty, sword.speed);
+    // Если быстро — много огня с кончика
+    if (sword.speed > 8) {
+      spawnFire(sword.tx, sword.ty, vtx * 0.5, vty * 0.5, Math.min(1, sword.speed / 20));
+    }
+  }
+
+  sword.prevHx = sword.hx; sword.prevHy = sword.hy;
+  sword.prevTx = sword.tx; sword.prevTy = sword.ty;
+
+  // ── РИСУЕМ ──
+
+  // Частицы (под мечом)
+  updateParticles();
+  drawParticles();
+
+  // Ножны на поясе (если меч не полностью вытащен)
+  if (sword.drawProgress < 0.95) {
+    drawSheath(sword.sheatheX, sword.sheatheY, sword.sheatheAngle, sword.drawProgress < 0.3);
+  }
+
+  // Меч
+  drawSword(sword.hx, sword.hy, sword.tx, sword.ty, sword.drawProgress, sword.speed);
+
+  // Индикатор захвата
+  if (!sword.grabbed && sword.sheathed) {
+    // Подсветка рукояти — "возьми меня"
+    const pulse = Math.sin(Date.now() * 0.005) * 0.4 + 0.6;
+    ctx.beginPath();
+    ctx.arc(sword.hx, sword.hy - 30, 20, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(255,200,0,${pulse})`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4,4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // HUD
+  let stateText = '';
+  let hintText = '';
+  if (sword.sheathed) {
+    stateText = '⚔️ МЕЧ В НОЖНАХ';
+    hintText = '👋 Поднеси ладонь к рукояти';
+  } else if (!sword.grabbed) {
+    stateText = '✨ МЕЧ СВОБОДЕН';
+    hintText = '👋 Схвати рукоять';
+  } else if (sword.grabHand === 'both') {
+    stateText = '🔥 ДВУРУЧНЫЙ ХВАТ';
+    hintText = `Скорость: ${Math.round(sword.speed)} | Огонь: ${particles.length}🔥`;
+  } else {
+    const h = sword.grabHand === 'right' ? '✋ ПРАВАЯ' : '🤚 ЛЕВАЯ';
+    stateText = `${h} РУКА`;
+    hintText = `Скорость: ${Math.round(sword.speed)} | ${sword.speed > 10 ? '🔥🔥🔥 ОГОНЬ!' : 'Размахни для огня'}`;
+  }
+
+  stateEl.textContent = stateText;
+  hintEl.textContent  = hintText;
+}
+
+// ══════════════════════════════════════════
+//  START
+// ══════════════════════════════════════════
+
+// Инициализируем позицию меча
+sword.hx = W / 2 + 50;
+sword.hy = H * 0.6;
+sword.tx = sword.hx;
+sword.ty = sword.hy - 120;
+
+startCamera('user');
+</script>
+</body>
+</html>
